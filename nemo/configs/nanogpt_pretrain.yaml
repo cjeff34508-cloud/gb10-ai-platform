@@ -1,0 +1,70 @@
+# PILLAR 1 — pretrain a nanoGPT FROM SCRATCH (random init) with NeMo AutoModel.
+# Override of /opt/Automodel/examples/llm_pretrain/nanogpt_pretrain.yaml:
+#   * smaller GPT (~15M params) so it trains from zero in minutes on one GB10
+#   * reads OUR .bin shard (the box's own docs, tokenized by prep_pretrain_data.py)
+#   * short run + checkpointing on, so we get a loss curve + a saved model + a sample
+# Paths are container-visible: the project is mounted at /workspace/proj (see run_container.sh).
+step_scheduler:
+  global_batch_size: 16
+  local_batch_size: 2
+  ckpt_every_steps: 100
+  num_epochs: 1
+  max_steps: 300
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 5
+
+# Tiny GPT-2-style model, RANDOM init (this is "build a model from scratch").
+# We use the explicit-HF-config path (from_config) — NOT build_gpt2_model — because the recipe's
+# checkpoint saver calls model.save_pretrained(), which the raw build_gpt2_model module lacks. An
+# HF GPT2 from_config is still random-init (from scratch) AND is HF-loadable for sampling/serving.
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_config
+  config:
+    _target_: transformers.GPT2Config
+    vocab_size: 50258
+    n_positions: 1024
+    n_ctx: 1024
+    n_embd: 384
+    n_layer: 6
+    n_head: 6
+    bos_token_id: 50256
+    eos_token_id: 50256
+
+# Our pre-tokenized shard(s) — produced by scripts/prep_pretrain_data.py (GPT-2 BPE, uint16).
+dataset:
+  _target_: nemo_automodel.components.datasets.llm.nanogpt_dataset.NanogptDataset
+  file_pattern: "/workspace/proj/data/pretrain/train_*.bin"
+  seq_len: 512
+  shuffle_files: true
+  align_to_bos: false
+  bos_token: 50256
+
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  shuffle: false
+  collate_fn: nemo_automodel.components.datasets.utils.default_collater
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 3.0e-4
+  betas: [0.9, 0.95]
+  weight_decay: 0.1
+
+checkpoint:
+  enabled: true
+  checkpoint_dir: /workspace/proj/outputs/pretrain_ckpt
+  # HF from_config model supports save_pretrained -> consolidated safetensors saves a loadable model.
+  model_save_format: safetensors
+  save_consolidated: true
+
+distributed:
+  strategy: fsdp2
+  dp_size: none
+  tp_size: 1
+  cp_size: 1
+  sequence_parallel: false

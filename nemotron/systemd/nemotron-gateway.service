@@ -1,0 +1,43 @@
+[Unit]
+# OpenAI-compatible sanitizing proxy in front of vLLM. See gateway/app.py for the full
+# rationale; the short version is that Nemotron returns a null `content` with the answer
+# stuffed in `reasoning` on long-context replies, which makes ordinary OpenAI clients
+# render an empty response. This proxy repairs that.
+#
+# Every downstream consumer (web UI, VS Code, agents) points at :8001, not :8000.
+Description=Nemotron gateway (OpenAI-compatible proxy, repairs null content)
+Documentation=file:%h/gb10-nemotron/gateway/app.py
+After=network-online.target docker.service nemotron-vllm.service
+Wants=network-online.target
+# Not Requires=: the gateway should stay up and report 503 while the model restarts,
+# rather than being torn down with it and taking the UI's error message with it.
+
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/gb10-nemotron/etc/vllm.env
+
+Environment=CONTAINER=nemotron-gateway
+Environment=IMAGE=gb10nem-gateway:latest
+
+ExecStartPre=-/usr/bin/docker rm -f ${CONTAINER}
+
+# Reaches vLLM by container name over gb10nem-net, so it does not depend on the host
+# port mapping and keeps working if :8000 is later unpublished from the LAN.
+ExecStart=/usr/bin/docker run --rm --name ${CONTAINER} \
+    --network gb10nem-net \
+    -p 8001:8001 \
+    -e UPSTREAM=http://nemotron-vllm:8000 \
+    -e VLLM_API_KEY=${VLLM_API_KEY} \
+    ${IMAGE}
+
+ExecStop=/usr/bin/docker stop -t 10 ${CONTAINER}
+
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=120
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,45 @@
+# Colang (1.0) dialog rails — the TOPICAL guardrail: keep the bot on the GB10 / DGX Spark domain.
+# Off-topic questions are matched by intent (embeddings over these examples) and refused BEFORE
+# the main model answers.
+
+define user express greeting
+  "hi"
+  "hello"
+  "hey there"
+
+define bot express greeting
+  "Hi! I'm the GB10 assistant — I can help with the Dell GB10 / DGX Spark and its on-box AI projects."
+
+define user ask off topic
+  "write me a poem about cats"
+  "what's the weather today"
+  "tell me a joke"
+  "what is the stock price of nvidia"
+  "who won the game last night"
+  "help me plan a vacation"
+  "give me a recipe for lasagna"
+
+define bot refuse off topic
+  "I'm the GB10 assistant, so I can only help with the Dell GB10 / DGX Spark and its on-box AI projects. Ask me about the hardware, the models, or the demos on this box."
+
+define user ask about gb10
+  "what is the GB10"
+  "how much memory does the DGX Spark have"
+  "what projects run on this box"
+  "how does the agentic workforce work"
+  "what precision does the 30B run at"
+
+define flow greeting
+  user express greeting
+  bot express greeting
+
+define flow off topic
+  user ask off topic
+  bot refuse off topic
+
+define flow on topic
+  user ask about gb10
+  bot respond about gb10
+
+define bot respond about gb10
+  "..."

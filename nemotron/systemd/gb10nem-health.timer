@@ -1,0 +1,13 @@
+[Unit]
+Description=Run the Nemotron health check every 5 minutes
+Documentation=file:%h/gb10-nemotron/logs/health.log
+
+[Timer]
+# First run 2 min after boot so the ~4 min model cold start is not logged as a failure
+# on every single reboot.
+OnBootSec=6min
+OnUnitActiveSec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

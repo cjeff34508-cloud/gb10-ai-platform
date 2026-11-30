@@ -1,0 +1,18 @@
+[project]
+name = "gb10-ai-platform"
+version = "1.0.0"
+description = "Platform layer for a Dell Pro Max GB10: one-model guard, project switcher, reasoning-model gateway, probes, NeMo lifecycle, RAG"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 130
+target-version = "py311"
+extend-exclude = ["docs", ".venv*"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+ignore = ["E501", "E731", "B008", "B904", "E402", "E701", "E702", "E741", "B905", "B007", "B023"]

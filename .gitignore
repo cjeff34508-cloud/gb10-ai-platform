@@ -1,0 +1,13 @@
+*.env
+etc/
+default.json
+__pycache__/
+*.py[cod]
+.venv*/
+.pytest_cache/
+.ruff_cache/
+nemo/outputs/
+nemo/data/
+logs/
+*.png
+!docs/screens/*.png

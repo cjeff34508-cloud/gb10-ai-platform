@@ -1,0 +1,7 @@
+[Unit]
+Description=Nemotron stack health check
+Documentation=file:%h/gb10-nemotron/bin/healthcheck.sh
+
+[Service]
+Type=oneshot
+ExecStart=%h/gb10-nemotron/bin/healthcheck.sh --quiet

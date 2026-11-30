@@ -1,0 +1,23 @@
+[Unit]
+# Applies the "start automatically on reboot" tick from the switcher page (gb10-switch/default.json).
+# Deliberately a SEPARATE unit from gb10-switch.service: the launcher must be restartable without
+# re-triggering a project switch, and this must run exactly once per boot.
+Description=GB10 boot default project (from the switcher page checkbox)
+After=network-online.target docker.service gb10-switch.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=%h/gb10-switch/apply-default.sh
+
+# Laguna is ~71 GiB and proj-switch.sh waits for it to answer before returning; nemotron ~4 min.
+# Allow the slowest case plus headroom rather than have systemd kill a legitimate cold start.
+TimeoutStartSec=1500
+
+# Same reason as gb10-switch.service: projects started here must OUTLIVE this unit. The default
+# KillMode=control-group would tear the running project down whenever this unit is stopped.
+KillMode=process
+
+[Install]
+WantedBy=default.target

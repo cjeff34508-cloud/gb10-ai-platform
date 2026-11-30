@@ -1,0 +1,147 @@
+# Poolside Laguna S-2.1 (NVFP4, 118B-total / 8B-active MoE) served by vLLM 0.27.1 on :8003,
+# OpenAI-compatible AND Anthropic-compatible (see the port note below).
+#
+# Containerized rather than a pip venv, for the same reason as nemotron-vllm.service: this box is
+# aarch64 + CUDA 13 + sm_121, where `pip install vllm` has no reliable prebuilt wheel. The official
+# arm64 image is verified working here.
+#
+# WHY vllm/vllm-openai:v0.27.1 AND NOT A CUSTOM BUILD: Laguna needs vLLM >= 0.25 (older stacks emit
+# token salad and fail tool calls SILENTLY). The community recipes build a custom v0.25.1 image
+# because the stock 0.25.1 lacked the parsers; 0.27.1 already ships them:
+#   vllm/reasoning/poolside_v1_reasoning_parser.py
+#   vllm/tool_parsers/poolside_v1_tool_parser.py
+# Verified present in this exact image tag before writing this unit.
+#
+# WHY :8003 AND NOT :8000: gb10-switch.service is defined to bind :8000 (currently disabled), and
+# the retired nemotron-vllm also used :8000. :8003 keeps Laguna clear of both.
+#
+# A user unit, not /etc/systemd/system: Linger=yes is set for this user, so user units start at
+# boot with no login session, and the unit runs as the owning user by nature. No sudo needed.
+[Unit]
+Description=Poolside Laguna S-2.1 (NVFP4) via vLLM
+Documentation=https://huggingface.co/poolside/Laguna-S-2.1-NVFP4
+Documentation=https://recipes.vllm.ai/poolside/Laguna-S-2.1
+After=network-online.target docker.service
+Wants=network-online.target
+
+# Bound the restart loop, so a bad config cannot re-wedge the box indefinitely.
+# These two keys MUST live in [Unit] — systemd ignores them in [Service].
+StartLimitIntervalSec=3600
+StartLimitBurst=3
+
+[Service]
+Type=simple
+
+# Holds VLLM_API_KEY (required — the server binds 0.0.0.0 and is LAN-reachable, so it must not be
+# open) and HF_TOKEN. Mode 600. `-` prefix = missing file is not fatal.
+EnvironmentFile=-%h/gb10-laguna/etc/vllm.env
+
+Environment=CONTAINER=laguna-vllm
+Environment=IMAGE=vllm/vllm-openai:v0.27.1
+Environment=MODEL=poolside/Laguna-S-2.1-NVFP4
+Environment=DRAFT=poolside/Laguna-S-2.1-DFlash-NVFP4
+
+# Clear any stale container left by a hard stop, so Restart= cannot fail on a name collision.
+# Box rule: only one model on the GPU at a time — refuse if another holds it (waits ≤60 s for a handoff).
+# ExecCondition (not ExecStartPre): a refusal SKIPS the unit cleanly — not "failed", so Restart= never
+# retries it and a health timer cannot loop on it. (RestartPreventExitStatus only covers the main process.)
+ExecCondition=%h/gb10-switch/one-model-guard.sh laguna-vllm
+ExecStartPre=-/usr/bin/docker rm -f ${CONTAINER}
+
+# MEMORY BUDGET — MEASURED FROM THE ACTUAL CHECKPOINT, not from the published figure.
+#
+#   Every community write-up calls this model "~71 GB". IT IS NOT. The repo is 92.9 GiB, and
+#   reading the safetensors headers shows why: only the MoE expert projections are NVFP4. The
+#   quantization_config `ignore` list excludes q_proj/k_proj/v_proj/o_proj and lm_head, so across
+#   the shards the checkpoint is ~57% BF16, ~38% packed U8 (FP4), ~5% FP8 scales. It is a
+#   PARTIALLY quantized checkpoint. Do not re-derive the budget from the 71 GB number.
+#
+#   The nemotron unit's lesson still applies and is why --kv-cache-memory is pinned:
+#   --gpu-memory-utilization alone does NOT bound the footprint. vLLM claims that fraction and
+#   fills whatever is left with KV blocks; at 0.91 unbounded it took 111.4 GiB and swapped.
+#
+#   Weights                                  92.8 GiB
+#   KV pool (pinned below)                    8.0 GiB
+#   activations / cudagraphs / overhead      ~8.7 GiB
+#                                           ----------
+#                                           ~109.5 GiB = 0.92 x ~119 GiB usable.
+#
+#   At 0.80 (the figure the plan started from) the budget is 95.2 GiB and only 0.3 GiB would
+#   remain after weights — the server cannot start at all. 0.92 is the floor that fits, not a
+#   performance choice.
+#
+# KV COST PER TOKEN: 48 layers = 12 full_attention + 36 sliding_attention (sliding_window=512).
+# Only the 12 global layers grow with context: 12 x 8 KV heads x 128 head_dim x 2 (K+V) x 2 B
+# = 48 KiB/token at BF16, halved to 24 KiB/token by --kv-cache-dtype fp8 below. An 8 GiB pool
+# therefore holds ~350K tokens — about 2.7 full-length 131072 sequences, matching --max-num-seqs 4.
+#
+# NO SPECULATIVE DECODING FOR NOW (deliberate, 2026-09-01): DFlash would add a 2.1 GiB draft model
+# and one source reports it is incompatible with a quantized KV cache — together that costs ~2.1 GiB
+# of weights plus a doubling of KV. There is no room for both DFlash and a workable context window
+# at 92.8 GiB of weights. This trades ~53 tok/s on code for ~19 tok/s in exchange for fitting.
+# To revisit, re-add:
+#   --speculative-config '{"method":"dflash","model":"poolside/Laguna-S-2.1-DFlash-NVFP4","num_speculative_tokens":7}'
+# and drop --kv-cache-dtype fp8, budgeting 2.1 GiB more. The draft weights are already downloaded.
+#
+# --default-chat-template-kwargs IS NOT OPTIONAL HERE. The model's chat_template.jinja ends with:
+#     {%- if add_generation_prompt -%}{{- "<assistant>" -}}
+#       {%- if enable_thinking -%}{{- '<think>' -}}{%- else -%}{{- '</think>' -}}{%- endif -%}
+# With enable_thinking UNSET, jinja treats it as falsy and injects a bare </think> into the PROMPT.
+# The poolside_v1 reasoning parser then sees a reasoning-end marker in the prompt, short-circuits,
+# and dumps the model's ENTIRE chain-of-thought into the `content` field prefixed with "</think>" —
+# which is what VS Code would render as the answer. Measured on this box before setting this.
+# Setting it explicitly (either value) fixes the split; `true` is chosen because interleaved
+# reasoning is this model's design point for agentic coding. To get terse non-reasoning answers,
+# flip to false here, or override per request with "chat_template_kwargs":{"enable_thinking":false}.
+#
+# CUTE_DSL_ARCH=sm_121a is REQUIRED — without it the NVFP4 MoE breaks silently rather than erroring.
+# MAX_JOBS/NVCC_THREADS cap the FlashInfer JIT: a cold flashinfer cache can otherwise exhaust
+# unified memory during nvcc. The cache is mounted so that JIT work survives restarts.
+ExecStart=/usr/bin/docker run --rm --name ${CONTAINER} \
+    --gpus all --ipc=host \
+    -p 8003:8003 \
+    -v %h/gb10-laguna/models/hf:/models/hf \
+    -v %h/gb10-laguna/models/flashinfer:/root/.cache/flashinfer \
+    -e HF_HOME=/models/hf \
+    -e HF_TOKEN=${HF_TOKEN} \
+    -e CUTE_DSL_ARCH=sm_121a \
+    -e MAX_JOBS=4 \
+    -e NVCC_THREADS=2 \
+    -e FLASHINFER_NVCC_THREADS=2 \
+    -e VLLM_NO_USAGE_STATS=1 \
+    -e DO_NOT_TRACK=1 \
+    ${IMAGE} \
+    --model ${MODEL} \
+    --served-model-name laguna-s-2.1 \
+    --trust-remote-code \
+    --max-model-len 131072 \
+    --max-num-seqs 4 \
+    --gpu-memory-utilization 0.92 \
+    --kv-cache-memory=8589934592 \
+    --kv-cache-dtype fp8 \
+    --default-chat-template-kwargs '{"enable_thinking": true}' \
+    --enable-auto-tool-choice \
+    --tool-call-parser poolside_v1 \
+    --reasoning-parser poolside_v1 \
+    --api-key ${VLLM_API_KEY} \
+    --host 0.0.0.0 --port 8003
+
+ExecStop=/usr/bin/docker stop -t 60 ${CONTAINER}
+
+# 137 = 128+SIGKILL, 143 = 128+SIGTERM. Unloading 93 GiB takes longer than docker's stop timeout,
+# so `docker stop` reliably ends up SIGKILLing the engine and `docker run` exits 137. Without this
+# every clean stop is recorded as a FAILURE, and StartLimitBurst=3 would then refuse to start the
+# service after three ordinary project switches. Measured: a normal stop exits 137 every time.
+SuccessExitStatus=137 143
+
+Restart=on-failure
+RestartSec=10
+
+# Cold start is ~10 minutes on this model (71 GiB of NVFP4 weights to page in, plus any FlashInfer
+# JIT on a cold cache). Without this, systemd's default 90 s start timeout would kill it mid-load
+# and then restart it forever.
+TimeoutStartSec=1200
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,104 @@
+[Unit]
+# Nemotron 3.5 Lightning (NVFP4) served by vLLM 0.27.1 on :8000, OpenAI-compatible.
+#
+# Containerized rather than a pip venv: this box is aarch64 + CUDA 13 + sm_121, where
+# `pip install vllm==0.27.1` has no reliable prebuilt wheel. The official arm64 image is
+# verified working here. Note the image ships sm_120 cubins and the GB10 reports sm_121 —
+# that is fine, SM 12.x is family-compatible, and this pairing is verified in practice.
+#
+# A user unit, not /etc/systemd/system: Linger=yes is set for this user, so user units start
+# at boot with no login session, and the unit runs as the owning user by nature. No sudo needed.
+Description=Nemotron 3.5 Lightning (NVFP4) via vLLM
+Documentation=https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4
+Documentation=file:%h/gb10-nemotron/ASSISTANT-README.md
+After=network-online.target docker.service
+Wants=network-online.target
+
+# Bound the restart loop, so a bad config cannot re-wedge the box indefinitely.
+# These two keys MUST live in [Unit] — systemd ignores them in [Service].
+StartLimitIntervalSec=1800
+StartLimitBurst=3
+
+[Service]
+Type=simple
+
+# Holds VLLM_API_KEY (required — the server binds 0.0.0.0 and is LAN-reachable, so it must
+# not be open) and optionally HF_TOKEN. Mode 600. `-` prefix = missing file is not fatal.
+EnvironmentFile=-%h/gb10-nemotron/etc/vllm.env
+
+Environment=CONTAINER=nemotron-vllm
+Environment=IMAGE=vllm/vllm-openai:v0.27.1
+Environment=MODEL=nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4
+Environment=DRAFT=nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4-DSpark
+
+# Clear any stale container left by a hard stop, so Restart= cannot fail on a name collision.
+# Box rule: only one model on the GPU at a time — refuse if another holds it (waits ≤60 s for a handoff).
+# ExecCondition (not ExecStartPre): a refusal SKIPS the unit cleanly — not "failed", so Restart= never
+# retries it and a health timer cannot loop on it. (RestartPreventExitStatus only covers the main process.)
+ExecCondition=%h/gb10-switch/one-model-guard.sh nemotron-vllm
+ExecStartPre=-/usr/bin/docker rm -f ${CONTAINER}
+
+# MEASURED ON THIS BOX, and the reason --kv-cache-memory is set explicitly:
+#   --gpu-memory-utilization alone does NOT bound the footprint. vLLM claims that fraction
+#   and fills whatever is left with KV blocks. At 0.91 unbounded it took 88.56 GiB of KV on
+#   top of 21.37 GiB of weights = 111.4 GiB resident, leaving 2.4 GiB free and 6.3 GiB of
+#   swap. --max-model-len does not help either; it only caps a single request's length.
+#
+#   This model costs ~5.2 KiB/token of KV — only 6 of its 52 layers are attention, the other
+#   46 are Mamba/MoE and hold no KV — which makes long context unusually cheap here.
+#
+# SIZED FOR THE 500K-CONTEXT / 110 GiB REQUIREMENT:
+#   --max-model-len 524288 (512K) is the per-request cap. Without raising this,
+#   --kv-cache-memory alone would not give a 500K window.
+#   --kv-cache-memory 24 GiB: one full 512K conversation costs ~2.75 GiB, so 24 GiB holds
+#   ~8 concurrent full-length sessions, matching --max-num-seqs 8.
+#   Projected total ~47 GiB, comfortably inside the 110 GiB budget.
+#
+# Keep num_speculative_tokens at 3. Depth 7 is slower on this hardware.
+# HOST PORT MOVED 8000 -> 8005 (2026-09-01). gb10-switch.service owns :8000 and is now enabled at
+# boot, so the raw vLLM port had to move. This is safe and invisible to the stack: nemotron-gateway
+# reaches this container BY NAME over gb10nem-net (UPSTREAM=http://nemotron-vllm:8000), not through
+# the host publish, and clients are supposed to use the gateway on :8001 anyway — the raw port
+# returns bare vLLM responses with the intermittent null-content bug the gateway exists to repair.
+# :8005 is kept only for direct debugging.
+ExecStart=/usr/bin/docker run --rm --name ${CONTAINER} \
+    --network gb10nem-net \
+    --gpus all --ipc=host \
+    -p 8005:8000 \
+    -v %h/gb10-nemotron/models/hf:/models/hf \
+    -e HF_HOME=/models/hf \
+    -e HF_TOKEN=${HF_TOKEN} \
+    -e VLLM_NO_USAGE_STATS=1 \
+    -e DO_NOT_TRACK=1 \
+    ${IMAGE} \
+    --model ${MODEL} \
+    --served-model-name nemotron-3.5-lightning \
+    --moe-backend marlin \
+    --kv-cache-dtype fp8 \
+    --max-model-len 524288 \
+    --max-num-seqs 8 \
+    --enable-prefix-caching \
+    --gpu-memory-utilization 0.85 \
+    --kv-cache-memory=25769803776 \
+    --speculative_config.model ${DRAFT} \
+    --speculative_config.num_speculative_tokens 3 \
+    --mamba-backend flashinfer \
+    --mamba-cache-mode align \
+    --reasoning-parser nemotron_v3 \
+    --tool-call-parser qwen3_coder \
+    --enable-auto-tool-choice \
+    --api-key ${VLLM_API_KEY} \
+    --host 0.0.0.0 --port 8000
+
+ExecStop=/usr/bin/docker stop -t 30 ${CONTAINER}
+
+Restart=on-failure
+RestartSec=5
+
+# Cold start on a 30B hybrid Mamba/MoE model is ~4 minutes. Without this, systemd's default
+# 90 s start timeout would kill it mid-load and then restart it forever.
+TimeoutStartSec=900
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target

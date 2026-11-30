@@ -1,0 +1,18 @@
+[Unit]
+Description=GB10 project switcher web launcher (demo|agent|agentic|hermes|nemotron|laguna) on :8000
+After=network.target
+
+[Service]
+Type=simple
+Environment=PORT=8000
+ExecStart=/usr/bin/python3 %h/gb10-switch/switch_server.py
+Restart=always
+RestartSec=3
+# Projects launched via /api/switch land in this service's cgroup, so the default
+# KillMode=control-group would take the RUNNING PROJECT down with the launcher on
+# every restart/reboot. Only ever kill the launcher itself; projects outlive it and
+# are stopped exclusively through proj-switch.sh.
+KillMode=process
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,29 @@
+# NeMo Guardrails config — wraps the LOCAL vLLM (:8503) with programmable rails.
+# The main model is served by vLLM (OpenAI-compatible); engine `openai` + base_url points at it.
+# Set OPENAI_API_KEY to any non-empty string (vLLM ignores it) — see demo_guardrails.sh.
+models:
+  - type: main
+    engine: openai
+    # Served model name on :8503 (bare, because vLLM's --served-model-name strips -FP8).
+    # Override with GB10_GUARD_MODEL if serving the fine-tuned model on a different name.
+    model: Qwen/Qwen3-Coder-30B-A3B-Instruct
+    parameters:
+      base_url: http://localhost:8503/v1
+      temperature: 0.2
+
+# Rails: screen the user input AND the bot output with LLM self-checks; topical control lives in
+# rails.co (Colang). Off-topic → refuse; unsafe in/out → block.
+rails:
+  input:
+    flows:
+      - self check input
+  output:
+    flows:
+      - self check output
+
+# Keep the dialog rails lightweight and deterministic for the demo.
+sample_conversation: |
+  user "Hello"
+    express greeting
+  bot express greeting
+    "Hi! I'm the GB10 assistant — I can help with the Dell GB10 / DGX Spark and its on-box AI projects."

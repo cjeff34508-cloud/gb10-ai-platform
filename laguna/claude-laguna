@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Launch Claude Code against the LOCAL Laguna S-2.1 server instead of Anthropic's API.
+#
+# WHY A WRAPPER AND NOT ~/.claude/settings.json: settings.json is global. Putting these vars there
+# would silently redirect EVERY Claude Code session — including the Anthropic-backed one you use
+# for normal work — at a 19 tok/s local model. This scopes the swap to one session.
+#
+# WHY NO LiteLLM / claude-code-router: Claude Code speaks the Anthropic Messages API and vLLM is
+# usually OpenAI-only, which is why the common recipe puts a translation proxy in the middle.
+# vLLM 0.27.1 does not need one — it mounts an Anthropic-native router unconditionally
+# (vllm/entrypoints/generate/api_router.py calls register_anthropic_api_router(app)), serving
+# POST /v1/messages and /v1/messages/count_tokens directly. Verified in this image before writing.
+#
+# Usage:  claude-laguna [any normal claude args]
+set -euo pipefail
+
+ENV_FILE="${LAGUNA_ENV:-$HOME/gb10-laguna/etc/vllm.env}"
+PORT=8003
+
+[ -r "$ENV_FILE" ] || { echo "claude-laguna: cannot read $ENV_FILE" >&2; exit 1; }
+KEY="$(grep '^VLLM_API_KEY=' "$ENV_FILE" | cut -d= -f2-)"
+[ -n "$KEY" ] || { echo "claude-laguna: VLLM_API_KEY empty in $ENV_FILE" >&2; exit 1; }
+
+# Fail fast with a useful message rather than letting Claude Code retry against a dead endpoint.
+if ! curl -sf -m 3 -H "Authorization: Bearer $KEY" "http://localhost:$PORT/v1/models" >/dev/null; then
+  echo "claude-laguna: nothing serving on :$PORT" >&2
+  echo "  start it with:  systemctl --user start laguna-vllm    (cold start ~10 min)" >&2
+  echo "  watch it with:  journalctl --user -u laguna-vllm -f" >&2
+  exit 1
+fi
+
+export ANTHROPIC_BASE_URL="http://localhost:$PORT"
+export ANTHROPIC_AUTH_TOKEN="$KEY"
+export ANTHROPIC_MODEL="laguna-s-2.1"
+export ANTHROPIC_SMALL_FAST_MODEL="laguna-s-2.1"   # else the haiku-class calls go to Anthropic
+export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
+
+exec claude "$@"
